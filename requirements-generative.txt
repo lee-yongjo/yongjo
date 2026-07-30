@@ -1,0 +1,9 @@
+# Optional, GPU recommended. Install only if you want local image / music / speech.
+# pip install -r requirements-generative.txt
+torch
+diffusers
+transformers
+accelerate
+safetensors
+audiocraft
+faster-whisper

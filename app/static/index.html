@@ -1,0 +1,198 @@
+<!doctype html>
+<html lang="ko">
+<head>
+<meta charset="utf-8" />
+<meta name="viewport" content="width=device-width, initial-scale=1" />
+<title>나만의 로컬 AI</title>
+<style>
+  :root { color-scheme: dark; --bg:#14151a; --panel:#1c1e26; --line:#2c2f3a; --fg:#e8e9ee; --muted:#9aa0b0; --accent:#6f8cff; }
+  * { box-sizing: border-box; }
+  body { margin:0; height:100vh; display:flex; font:15px/1.55 -apple-system,"Segoe UI",Roboto,"Malgun Gothic",sans-serif; background:var(--bg); color:var(--fg); }
+  aside { width:300px; flex:none; border-right:1px solid var(--line); padding:16px; overflow-y:auto; background:var(--panel); }
+  main { flex:1; display:flex; flex-direction:column; min-width:0; }
+  h1 { font-size:16px; margin:0 0 4px; }
+  h2 { font-size:12px; text-transform:uppercase; letter-spacing:.08em; color:var(--muted); margin:20px 0 8px; }
+  #status { font-size:12px; color:var(--muted); white-space:pre-line; }
+  #log { flex:1; overflow-y:auto; padding:24px; display:flex; flex-direction:column; gap:16px; }
+  .msg { max-width:760px; padding:12px 14px; border-radius:12px; white-space:pre-wrap; word-break:break-word; }
+  .user { align-self:flex-end; background:#2b3a6b; }
+  .assistant { align-self:flex-start; background:var(--panel); border:1px solid var(--line); }
+  .tool { align-self:flex-start; font-size:12.5px; color:var(--muted); background:#191b22; border:1px dashed var(--line); font-family:ui-monospace,Consolas,monospace; }
+  .tool pre { margin:6px 0 0; white-space:pre-wrap; max-height:200px; overflow:auto; }
+  form { display:flex; gap:8px; padding:16px; border-top:1px solid var(--line); background:var(--panel); }
+  textarea { flex:1; resize:none; height:64px; padding:10px; border-radius:10px; border:1px solid var(--line); background:#12131a; color:var(--fg); font:inherit; }
+  button { padding:0 18px; border:0; border-radius:10px; background:var(--accent); color:#fff; font-weight:600; cursor:pointer; }
+  button:disabled { opacity:.5; cursor:default; }
+  label.upload { display:block; padding:10px; border:1px dashed var(--line); border-radius:10px; text-align:center; cursor:pointer; color:var(--muted); font-size:13px; }
+  ul { list-style:none; margin:8px 0 0; padding:0; font-size:13px; }
+  li { display:flex; justify-content:space-between; gap:8px; padding:6px 0; border-bottom:1px solid var(--line); }
+  li span { overflow:hidden; text-overflow:ellipsis; white-space:nowrap; }
+  li button { background:none; color:var(--muted); padding:0 4px; font-weight:400; }
+  .row { display:flex; align-items:center; gap:8px; font-size:13px; color:var(--muted); margin-top:8px; }
+  a { color:var(--accent); }
+</style>
+</head>
+<body>
+<aside>
+  <h1>나만의 로컬 AI</h1>
+  <div id="status">상태 확인 중…</div>
+
+  <h2>파일 첨부</h2>
+  <label class="upload">
+    PDF · Excel · PPT · Word · 이미지 · 음악 선택
+    <input id="file" type="file" multiple hidden />
+  </label>
+  <div id="uploadMsg" class="row"></div>
+
+  <h2>지식 베이스</h2>
+  <ul id="docs"></ul>
+
+  <h2>설정</h2>
+  <div class="row"><input id="useTools" type="checkbox" checked /> <label for="useTools">도구 사용(검색·코드·생성)</label></div>
+  <div class="row"><select id="model"></select></div>
+</aside>
+
+<main>
+  <div id="log"></div>
+  <form id="form">
+    <textarea id="input" placeholder="무엇이든 물어보세요. 파일을 올리면 그 내용을 근거로 답합니다." ></textarea>
+    <button id="send" type="submit">보내기</button>
+  </form>
+</main>
+
+<script>
+const log = document.getElementById('log');
+const history = [];
+
+function bubble(cls, text) {
+  const el = document.createElement('div');
+  el.className = `msg ${cls}`;
+  el.textContent = text;
+  log.appendChild(el);
+  log.scrollTop = log.scrollHeight;
+  return el;
+}
+
+async function refreshStatus() {
+  const res = await fetch('/api/health');
+  const info = await res.json();
+  if (info.authenticated === false) { location.href = '/login'; return; }
+  document.getElementById('status').textContent =
+    `Ollama: ${info.ollama}\n대화 모델: ${info.chat_model}\n문서: ${info.documents}개`;
+  const select = document.getElementById('model');
+  select.innerHTML = '';
+  const names = info.models.length ? info.models : [info.chat_model];
+  for (const name of names) {
+    const option = document.createElement('option');
+    option.value = option.textContent = name;
+    option.selected = name === info.chat_model;
+    select.appendChild(option);
+  }
+}
+
+async function refreshDocs() {
+  const docs = await (await fetch('/api/documents')).json();
+  const list = document.getElementById('docs');
+  list.innerHTML = '';
+  if (!docs.length) { list.innerHTML = '<li><span>아직 없음</span></li>'; return; }
+  for (const doc of docs) {
+    const li = document.createElement('li');
+    const span = document.createElement('span');
+    span.textContent = `${doc.name} (${doc.kind})`;
+    span.title = span.textContent;
+    const del = document.createElement('button');
+    del.textContent = '✕';
+    del.onclick = async () => {
+      await fetch(`/api/documents/${doc.id}`, { method: 'DELETE' });
+      refreshDocs(); refreshStatus();
+    };
+    li.append(span, del);
+    list.appendChild(li);
+  }
+}
+
+document.getElementById('file').onchange = async (event) => {
+  const msg = document.getElementById('uploadMsg');
+  for (const file of event.target.files) {
+    msg.textContent = `${file.name} 처리 중…`;
+    const body = new FormData();
+    body.append('file', file);
+    const res = await fetch('/api/upload', { method: 'POST', body });
+    const data = await res.json();
+    msg.textContent = res.ok
+      ? `${file.name}: ${data.chunks}개 조각 색인 완료`
+      : `${file.name}: 실패 - ${data.detail}`;
+    await refreshDocs();
+  }
+  event.target.value = '';
+  refreshStatus();
+};
+
+document.getElementById('form').onsubmit = async (event) => {
+  event.preventDefault();
+  const input = document.getElementById('input');
+  const text = input.value.trim();
+  if (!text) return;
+  input.value = '';
+  bubble('user', text);
+  history.push({ role: 'user', content: text });
+
+  const send = document.getElementById('send');
+  send.disabled = true;
+  let answer = null;
+
+  const res = await fetch('/api/chat', {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({
+      messages: history,
+      model: document.getElementById('model').value || null,
+      use_tools: document.getElementById('useTools').checked,
+    }),
+  });
+
+  const reader = res.body.getReader();
+  const decoder = new TextDecoder();
+  let buffer = '';
+  while (true) {
+    const { value, done } = await reader.read();
+    if (done) break;
+    buffer += decoder.decode(value, { stream: true });
+    const parts = buffer.split('\n\n');
+    buffer = parts.pop();
+    for (const part of parts) {
+      if (!part.startsWith('data: ')) continue;
+      const event = JSON.parse(part.slice(6));
+      if (event.type === 'tool') {
+        if (event.status === 'running') {
+          bubble('tool', `▶ ${event.name}(${JSON.stringify(event.arguments)})`);
+        } else {
+          bubble('tool', `✔ ${event.name} 결과\n${event.result.slice(0, 800)}`);
+        }
+      } else if (event.type === 'token') {
+        if (!answer) answer = bubble('assistant', '');
+        answer.textContent += event.text;
+        log.scrollTop = log.scrollHeight;
+      } else if (event.type === 'done') {
+        history.push({ role: 'assistant', content: event.content });
+      } else if (event.type === 'error') {
+        bubble('tool', `오류: ${event.message}`);
+      }
+    }
+  }
+  send.disabled = false;
+  input.focus();
+};
+
+document.getElementById('input').onkeydown = (event) => {
+  if (event.key === 'Enter' && !event.shiftKey) {
+    event.preventDefault();
+    document.getElementById('form').requestSubmit();
+  }
+};
+
+refreshStatus();
+refreshDocs();
+</script>
+</body>
+</html>
